@@ -540,6 +540,16 @@ async function mapLimit(items, limit, fn) {
   return out;
 }
 
+// ¿La red tiene RPC para leer de la cadena? Unas lo declaran como `rpcUrl` (uno) y otras
+// como `rpcUrls` (lista con failover); Polygon y Ethereum SOLO tienen la lista. Mirar solo
+// `rpcUrl` las dejaba sin el respaldo por RPC cuando The Graph cae y sin la lectura de
+// fees pendientes. Caso real (4-dic-2026): el índice de Uniswap V3 en Polygon de The Graph
+// con `indexing_error` → "Análisis con errores" en cada wallet, teniendo RPC de sobra.
+function chainTieneRpc(chainKey) {
+  const c = state.chains[chainKey];
+  return !!(c && (c.rpcUrl || (Array.isArray(c.rpcUrls) && c.rpcUrls.some(Boolean))));
+}
+
 // eth_call resiliente: acepta un RPC (string) o una lista (rota entre ellos) y
 // reintenta con backoff ante fallos transitorios (429 / 5xx / red).
 async function rpcEthCall(rpcOrList, to, data, blockTag) {
@@ -2123,7 +2133,7 @@ async function backfillUncollectedFromRPC(positions, onProgress) {
     // 0.00 real (o del importe recuperable si se retiró liquidez sin cobrar fees).
     // Las quemadas/reconstruidas quedan fuera: sin NFT no hay nada que leer (y su
     // pendiente es 0 por definición — burn exige tokensOwed=0).
-    .filter((p) => p.uncollected === null && !p.reconstructed && state.chains[p.chainKey]?.rpcUrl)
+    .filter((p) => p.uncollected === null && !p.reconstructed && chainTieneRpc(p.chainKey))
     .map(async (p) => {
       const chain = state.chains[p.chainKey];
       // Lista con FAILOVER (rpcEthCall rota endpoints ante 429/5xx): el RPC público de
@@ -3599,7 +3609,7 @@ async function fetchAllPositions(address) {
       console.error(`[${chainKey}]`, e);
       // Fallback RPC-directo si el subgraph cae (p.ej. Base: "bad indexers" de The Graph):
       // descubre las posiciones V3 leyendo el NFT manager por RPC, sin depender de The Graph.
-      if (chain.uniNftManager && chain.rpcUrl && UNIV3_FACTORY[chainKey]) {
+      if (chain.uniNftManager && chainTieneRpc(chainKey) && UNIV3_FACTORY[chainKey]) {
         try {
           const open = await fetchPositionsFromRPCDirect(address, chainKey);
           if (Array.isArray(open)) {
@@ -5673,7 +5683,7 @@ async function analyzeAddressCore(addr, opts = {}) {
   // números finales). En navegador NO se pide aquí (awaitBackfill=false): lo orquesta
   // analyze() en segundo plano con render, exactamente como siempre.
   if (opts.awaitBackfill && positions.length) {
-    const pendingRPC = positions.filter((p) => p.uncollected === null && !p.reconstructed && state.chains[p.chainKey]?.rpcUrl).length;
+    const pendingRPC = positions.filter((p) => p.uncollected === null && !p.reconstructed && chainTieneRpc(p.chainKey)).length;
     if (pendingRPC > 0) {
       try { await backfillUncollectedFromRPC(positions, opts.onBackfillTick || (() => {})); } catch (e) { console.warn("backfill:", e); }
     }
@@ -5730,7 +5740,7 @@ async function analyze() {
 
     if (positions.length) {
       // Backfill por RPC de fees no cobradas en chains con tickField scalar
-      const pendingRPC = positions.filter((p) => p.uncollected === null && !p.reconstructed && state.chains[p.chainKey]?.rpcUrl).length;
+      const pendingRPC = positions.filter((p) => p.uncollected === null && !p.reconstructed && chainTieneRpc(p.chainKey)).length;
       if (pendingRPC > 0) {
         const baseMsg = document.getElementById("status-msg").textContent;
         backfillUncollectedFromRPC(positions, (done) => {
@@ -5853,7 +5863,7 @@ if (HAS_DOM) document.addEventListener("DOMContentLoaded", init);
       Promise.resolve(typeof analyze === "function" ? analyze() : null)
         .then(async () => {
           // Esperar backfill RPC antes de enviar resultado (Arbitrum/Base usan tickField scalar)
-          const needsRPC = (state.positions || []).filter((p) => p.uncollected === null && !p.reconstructed && state.chains[p.chainKey]?.rpcUrl);
+          const needsRPC = (state.positions || []).filter((p) => p.uncollected === null && !p.reconstructed && chainTieneRpc(p.chainKey));
           if (needsRPC.length > 0) await backfillUncollectedFromRPC(state.positions).catch(() => {});
           // Snapshots para línea temporal de fees
           let timeline = [];
