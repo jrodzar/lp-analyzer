@@ -628,6 +628,50 @@ async function rpcCallFallback(rpcs, to, data, blockTag) {
   }
   throw lastErr || new Error("todos los RPC fallaron");
 }
+
+// Tipo que el vault paga AHORA a quien presta (% anual), leído del contrato. La ficha enseña el
+// APR medio de toda la vida del préstamo; esto es lo otro: lo que paga hoy. El modelo de interés
+// da el tipo por segundo para la caja y la deuda de este momento (con la caja ENTERA: restarle
+// las reservas da otro número, que no es el que se cobra) y se le quita la parte del protocolo.
+// Comprobado contra el crecimiento real de convertToAssets en Base y Arbitrum.
+const SEL_REVERT_VAULTINFO = "0x501ec738"; // vaultInfo() → deuda, prestado, caja, reservas, …
+const SEL_REVERT_IRM       = "0xf3fdb15a"; // interestRateModel()
+const SEL_REVERT_RESERVE   = "0x879f4130"; // reserveFactorX32()
+const SEL_REVERT_RATES     = "0x3af106e5"; // getRatesPerSecondX64(caja, deuda) → pedir, prestar
+async function revertTipoHoyLeer(c) {
+  const largo = (h) => String(h || "").replace(/^0x/, "").length;
+  const info = await rpcCallFallback(c.rpcs, c.vault, SEL_REVERT_VAULTINFO);
+  if (largo(info) < 64 * 4) throw new Error("vaultInfo() sin datos");
+  const deuda = decU(info, 0), caja = decU(info, 2);
+  const irm = await rpcCallFallback(c.rpcs, c.vault, SEL_REVERT_IRM);
+  if (largo(irm) < 64) throw new Error("interestRateModel() sin datos");
+  const rfHex = await rpcCallFallback(c.rpcs, c.vault, SEL_REVERT_RESERVE);
+  if (largo(rfHex) < 64) throw new Error("reserveFactorX32() sin datos");
+  const rf = decU(rfHex, 0), Q32 = 1n << 32n;
+  if (rf > Q32) throw new Error("reserveFactorX32 fuera de rango");
+  const u256 = (v) => v.toString(16).padStart(64, "0");
+  const tipos = await rpcCallFallback(c.rpcs, decAddr(irm, 0), SEL_REVERT_RATES + u256(caja) + u256(deuda));
+  if (largo(tipos) < 64 * 2) throw new Error("getRatesPerSecondX64() sin datos");
+  return Number(decU(tipos, 1) * (Q32 - rf) / Q32 * 31536000n * 1000000n / (1n << 64n)) / 10000;
+}
+// Es del vault, no de la wallet: una lectura por red cada 5 min para todas las carteras. NUNCA
+// rechaza ni retiene el análisis: si falla o tarda más de 6 s devuelve null y la ficha sale sin
+// la línea «hoy paga» (jamás con un «0 %» inventado). Un fallo no se guarda.
+const _revertTipoHoy = {}; // chainKey → { t, p }
+function revertTipoHoy(chainKey, c) {
+  const g = _revertTipoHoy[chainKey];
+  if (g && Date.now() - g.t < 5 * 60 * 1000) return g.p;
+  const entrada = { t: Date.now(), p: null };
+  entrada.p = Promise.race([
+    revertTipoHoyLeer(c).then((v) => (isFinite(v) && v > 0 ? v : null)),
+    new Promise((res) => setTimeout(() => res(null), 6000)),
+  ]).catch(() => null).then((v) => {
+    if (v == null && _revertTipoHoy[chainKey] === entrada) delete _revertTipoHoy[chainKey];
+    return v;
+  });
+  _revertTipoHoy[chainKey] = entrada;
+  return entrada.p;
+}
 // Llamada RPC cruda (eth_getLogs / eth_blockNumber / eth_getBlockByNumber) probando
 // la lista de endpoints. Misma resiliencia que rpcEthCall, sin el molde de eth_call.
 async function rpcAny(rpcs, method, params) {
@@ -1753,6 +1797,9 @@ async function fetchRevertLending(owner) {
 
       let depositedUSD = null, gainsUSD = null, openedAt = null, ageDays = null, apr = null, timelineSeries = null, aprBaseUSD = null;
       const closed = !open;
+      // Lo que paga el vault hoy: solo para pintar la ficha (en el Vigía sin pantalla no se lee),
+      // en paralelo con el resto y sin poder tumbar ni retener la posición.
+      const tipoHoyP = HAS_DOM ? revertTipoHoy(chainKey, c) : Promise.resolve(null);
       // Si el histórico vino VACÍO en una ABIERTA (Blockscout degradado), dejamos interés
       // null → card "—" y el total no se infla (guard de inflación). En CERRADA siempre hay
       // histórico (lo exige el guard de arriba). INCOMPLETO cuenta igual que vacío.
@@ -1770,9 +1817,11 @@ async function fetchRevertLending(owner) {
         ({ apr, base: aprBaseUSD } = aprLending(gainsUSD, depositedUSD, ageDays, h.events, now, priceUSD));
         timelineSeries = await buildLendingTimelineExact(chainKey, c.rpcs, c.vault, owner, dec, h.events, priceUSD, gainsUSD, now);
       }
+      let tipoHoy = null;
+      try { tipoHoy = await tipoHoyP; } catch (e) {}
       return {
         _lending: true, chainKey, chainName: c.name, vault: c.vault, asset: symbol, assetAddr, decimals: dec, owner,
-        currentValueUSD, depositedUSD, gainsUSD, apr, aprBaseUSD,
+        currentValueUSD, depositedUSD, gainsUSD, apr, aprBaseUSD, tipoHoy,
         ageDays: ageDays || 0, openedAt: openedAt || now,
         // campos compatibles con aggregate()/orden/portfolio
         feesUSD: gainsUSD || 0, uncollectedUSD: 0, ilUSD: 0,
@@ -4730,8 +4779,40 @@ function aprLending(gainsUSD, depositedUSD, ageDays, events, hastaTs, priceUSD) 
   return { apr: (gainsUSD / base) * (365 / ageDays) * 100, base };
 }
 
+// Capital que queda DENTRO tras cada movimiento (unidades del activo): lo metido menos lo sacado,
+// sin bajar de cero — si un retiro saca más de lo que había dentro, lo que sobra era interés.
+// UNA sola cuenta para la tabla «📜 logs» y para la línea «capital dentro» de la ficha: así no
+// pueden decir cosas distintas. Devuelve los movimientos ordenados y el capital tras cada uno.
+function capitalDentroSerie(events) {
+  const evs = (events || []).filter((e) => e && isFinite(e.amt) && e.amt > 0).slice().sort((a, b) => (a.ts || 0) - (b.ts || 0));
+  let dentro = 0;
+  const serie = evs.map((e) => {
+    dentro += e.type === "dep" ? e.amt : -e.amt;
+    if (dentro < 1e-9) dentro = 0;
+    return dentro;
+  });
+  return { evs, serie };
+}
+
+// Lo que la ficha de un préstamo ABIERTO enseña como «capital dentro»: el último valor de esa
+// cuenta. El «depo» de antes era lo metido menos lo retirado de toda la vida, y tras sacar
+// intereses y volver a entrar salía MENOR que lo que hay dentro (y contradecía a la tabla).
+// Solo cambia lo que se pinta: depositedUSD, las ganancias y los totales siguen igual.
+// `retiradas` = el interés que ya salió del vault con los retiros (dentro − neto de toda la vida).
+// Devuelve null —y la ficha pinta el «depo» de siempre— si el préstamo está cerrado, si no hay
+// neto demostrado (historial incompleto) o si los movimientos no dan ese mismo neto.
+function capitalDentroAhora(p) {
+  if (!p || p.closed || p.depositedUSD == null || !isFinite(p.depositedUSD)) return null;
+  const { evs, serie } = capitalDentroSerie(p._lendEvents);
+  if (!evs.length) return null;
+  const neto = evs.reduce((s, e) => s + (e.type === "dep" ? e.amt : -e.amt), 0);
+  if (Math.abs(neto - p.depositedUSD) > 0.01) return null; // la ficha y sus movimientos no hablan del mismo historial
+  const dentro = serie[serie.length - 1];
+  return { dentro, retiradas: Math.max(0, dentro - p.depositedUSD) };
+}
+
 function lendingLogHTML(p) {
-  const evs = (p._lendEvents || []).filter((e) => e && isFinite(e.amt) && e.amt > 0).slice().sort((a, b) => (a.ts || 0) - (b.ts || 0));
+  const { evs, serie } = capitalDentroSerie(p._lendEvents);
   if (!evs.length) return "";
   const chain = state.chains[p.chainKey] || {};
   const explorer = chain.explorer || "";
@@ -4745,11 +4826,9 @@ function lendingLogHTML(p) {
   const fmtTx = (h) => (h && explorer)
     ? `<a href="${explorer}/tx/${h}" target="_blank" class="font-mono text-fuchsia-300 hover:underline">${h.slice(0, 6)}…${h.slice(-4)}</a>`
     : `<span class="text-slate-600">—</span>`;
-  let dentro = 0;
-  const rows = evs.map((e) => {
+  const rows = evs.map((e, i) => {
     const esDep = e.type === "dep";
-    dentro += esDep ? e.amt : -e.amt;
-    if (dentro < 1e-9) dentro = 0;
+    const dentro = serie[i];
     return `
       <tr class="border-t border-slate-800">
         <td class="px-2 py-1 text-slate-400">${fmtDate(e.ts)}</td>
@@ -4800,6 +4879,9 @@ function lendingCard(p) {
     el.setAttribute("data-lending-owner", p.owner);
   }
   const gain = p.gainsUSD;
+  const cd = capitalDentroAhora(p);             // null → se pinta el «depo» de siempre
+  const hoyUSD = cd ? cd.dentro : p.depositedUSD; // el capital «de hoy» que cita la nota del APR
+  const tipoHoy = (p.tipoHoy != null && isFinite(p.tipoHoy) && p.tipoHoy > 0) ? p.tipoHoy : null;
   el.innerHTML = `
     <div class="flex items-start justify-between gap-2">
       <div class="min-w-0">
@@ -4820,15 +4902,18 @@ function lendingCard(p) {
       <div class="bg-slate-950/40 rounded-lg p-2">
         <div class="text-[10px] uppercase tracking-wide text-slate-500">Valor actual</div>
         <div class="font-semibold">${fmtUSD(p.currentValueUSD)}</div>
-        <div class="text-[10px] text-slate-400 mt-0.5">depo ${p.depositedUSD == null ? "—" : fmtUSD(p.depositedUSD)}</div>
+        <div class="text-[10px] text-slate-400 mt-0.5">${cd ? `capital dentro ${fmtUSD(cd.dentro)}` : `depo ${p.depositedUSD == null ? "—" : fmtUSD(p.depositedUSD)}`}</div>
       </div>
       <div class="bg-slate-950/40 rounded-lg p-2">
         <div class="text-[10px] uppercase tracking-wide text-slate-500">Ganancias (interés)</div>
         <div class="font-semibold ${pnlColor(gain)}">${gain == null ? "—" : fmtUSD(gain)}</div>
+        ${cd && gain != null && cd.retiradas >= 0.005 ? `<div class="text-[10px] text-slate-400 mt-0.5">${infoToggle(`ya retiradas ${fmtUSD(cd.retiradas)}`,
+          `Interés que ya salió del vault con tus retiros. El resto de las ganancias sigue dentro, sumado al valor actual. Por eso el capital dentro más las ganancias no da el valor actual.`)}</div>` : ""}
         <div class="text-[10px] text-slate-400 mt-0.5">${p.apr == null ? (p._histIncompleta ? infoToggle("APR — · historial incompleto",
           `La cadena tiene movimientos de este préstamo que el historial todavía no muestra (las participaciones no cuadran). Antes que contar un depósito como interés, se deja en blanco y no se suma a las fees. Se completa solo en cuanto cuadre.`) : "APR —") : infoToggle(
           `APR ~ ${p.apr.toFixed(1)}% · MPR ~ ${(p.apr / 12).toFixed(2)}%`,
-          `Anualizado sobre el <b>capital medio</b> del periodo${p.aprBaseUSD ? " (" + fmtUSD(p.aprBaseUSD) + ")" : ""}, no sobre el de hoy${p.aprBaseUSD && p.depositedUSD && Math.abs(p.aprBaseUSD - p.depositedUSD) / p.depositedUSD > 0.05 ? " (" + fmtUSD(p.depositedUSD) + ")" : ""}. Si no fuera así, meter dinero nuevo hundiría el APR sin que el vault hubiera cambiado de tasa: el interés viejo se repartiría entre un capital que aún no lo ha generado.`)}</div>
+          `Anualizado sobre el <b>capital medio</b> del periodo${p.aprBaseUSD ? " (" + fmtUSD(p.aprBaseUSD) + ")" : ""}, no sobre el de hoy${p.aprBaseUSD && hoyUSD && Math.abs(p.aprBaseUSD - hoyUSD) / hoyUSD > 0.05 ? " (" + fmtUSD(hoyUSD) + ")" : ""}. Si no fuera así, meter dinero nuevo hundiría el APR sin que el vault hubiera cambiado de tasa: el interés viejo se repartiría entre un capital que aún no lo ha generado.${tipoHoy != null ? " <b>Hoy paga</b> es otra cosa: el tipo del vault en este momento, leído del contrato. Cambia cada día." : ""}`)}</div>
+        ${tipoHoy != null ? `<div class="text-[10px] text-slate-400 mt-0.5">hoy paga ~${tipoHoy.toFixed(1)}%</div>` : ""}
       </div>
     </div>
     <details class="text-xs">
