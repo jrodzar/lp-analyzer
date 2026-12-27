@@ -1439,6 +1439,23 @@ function capitalDentroSerie(events) {
   return { evs, serie };
 }
 
+// Coste EN DÓLARES de lo que queda dentro tras cada movimiento, a PRECIO MEDIO — el mismo
+// criterio que el «precio medio de entrada» de los tokens sueltos. Un depósito suma lo que valía
+// ese día; un retiro se lleva su parte proporcional del coste (lo que sale, sale a su precio
+// medio); si no queda nada dentro, el coste vuelve a cero y lo siguiente empieza de nuevo.
+// Recibe los movimientos y la serie de capitalDentroSerie: recorre exactamente la misma cuenta.
+function costeDentroSerie(evs, serie) {
+  let coste = 0, antes = 0;
+  return evs.map((e, i) => {
+    const dentro = serie[i];
+    if (e.type === "dep") coste += e.usd;
+    else coste = antes > 0 ? coste * (dentro / antes) : 0;
+    if (dentro === 0) coste = 0;
+    antes = dentro;
+    return coste;
+  });
+}
+
 // Lo que la ficha de un préstamo ABIERTO enseña como «capital dentro»: el último valor de esa
 // cuenta. El «depo» de antes es depositedUSD: TODO lo depositado desde el principio, sin restar
 // retiros y en dólares del día de cada depósito; con retiros de por medio no dice lo que hay
@@ -1446,9 +1463,13 @@ function capitalDentroSerie(events) {
 // las ganancias y los totales siguen igual.
 //   · Estable (USDC…): un token = $1, así que se pinta en dólares. `retiradas` = el interés que
 //     ya salió del vault con los retiros (dentro − (metido − sacado)).
-//   · No estable (SOL…): se pinta en tokens, con el coste en dólares al lado (depositedUSD, por el
-//     que la ficha cuadra: coste + interés + precio = valor). Solo si NUNCA se ha retirado: con
-//     retiros ese coste ya no es el de lo que queda dentro, y se deja el «depo» de siempre.
+//   · No estable (SOL…): se pinta en tokens, con el coste en dólares al lado. Sin retiros el
+//     coste es depositedUSD y la ficha cuadra: coste + precio + interés = valor.
+//   · No estable CON retiros: el coste de lo que queda dentro se lleva a PRECIO MEDIO
+//     (costeDentroSerie) y el efecto del precio se parte en dos: `precioDentro` (lo que queda
+//     dentro a precio de hoy menos su coste; es lo que pinta la caja) y `precioRetirado` (el resto
+//     de _precioUSD: lo que el precio ya dio o quitó con lo retirado; va a «detalles»). Cuadra:
+//     coste + precioDentro + interés − interés ya retirado (a precio de hoy) = valor.
 // Devuelve null —y la ficha pinta el «depo» de siempre— si el préstamo está cerrado, si el
 // historial está incompleto o si los movimientos no dan las mismas sumas que la ficha.
 function capitalDentroAhora(p) {
@@ -1460,8 +1481,24 @@ function capitalDentroAhora(p) {
   const dentro = serie[serie.length - 1];
   if (p._noEstable) {
     const tok = p._lendTok;
-    if (wd > 0 || !tok || tok.wd > 0 || Math.abs(dep - tok.dep) > 1e-6 * Math.max(1, tok.dep)) return null;
-    return { noEstable: true, dentro, retiradas: 0 };
+    if (!tok || Math.abs(dep - tok.dep) > 1e-6 * Math.max(1, tok.dep)) return null;
+    if (!(wd > 0) && !(tok.wd > 0)) return { noEstable: true, dentro, retiradas: 0 };
+    // Con retiros. Todo lo que sigue tiene que cuadrar con lo que la ficha ya calculó; si no, «depo».
+    if (Math.abs(wd - tok.wd) > 1e-6 * Math.max(1, tok.wd)) return null;
+    const usdDe = (tipoDep) => evs.reduce((t, e) => t + ((e.type === "dep") === tipoDep ? e.usd : 0), 0);
+    const cercaUSD = (a, b) => isFinite(a) && Math.abs(a - b) <= Math.max(0.01, 1e-6 * Math.abs(b));
+    if (!cercaUSD(usdDe(true), p.depositedUSD) || !cercaUSD(usdDe(false), p.withdrawnUSD || 0)) return null;
+    const sub = p._subyacenteAhora, interes = p._interesTok;
+    if (p.gainsUSD == null || !isFinite(p.gainsUSD) || interes == null || !isFinite(interes)) return null;
+    if (p._precioUSD == null || !isFinite(p._precioUSD) || !(sub > 0) || !(p.currentValueUSD > 0)) return null;
+    const retiradas = Math.max(0, dentro - (dep - wd)); // interés (en tokens) que ya salió con los retiros
+    if (Math.abs(dentro + interes - retiradas - sub) > 4e-6 * Math.max(1, sub)) return null; // lo de dentro + su interés = lo que hay en el vault
+    const costes = costeDentroSerie(evs, serie);
+    const coste = costes[costes.length - 1];
+    if (!isFinite(coste) || coste < 0) return null;
+    const precio = p.currentValueUSD / sub; // precio de hoy del activo, el mismo con el que se valoró la ficha
+    const precioDentro = dentro * precio - coste;
+    return { noEstable: true, conRetiros: true, dentro, coste, retiradas, retiradasUSD: retiradas * precio, precioDentro, precioRetirado: p._precioUSD - precioDentro };
   }
   const cerca = (a, b) => Math.abs(a - b) <= Math.max(0.01, 0.002 * Math.abs(b));
   if (!cerca(dep, p.depositedUSD) || !cerca(wd, p.withdrawnUSD || 0)) return null; // ficha y movimientos no hablan del mismo historial (o el activo no vale $1)
@@ -1540,7 +1577,17 @@ function lendingCard(p) {
   // interés. La ficha lo separa: interés (en el activo y en $) por un lado, precio por otro.
   const noEst = !!p._noEstable;
   const depTokTxt = (noEst && p._lendTok && p._lendTok.dep > 0) ? ` · ${fmtToken(p._lendTok.dep, p.asset)}` : "";
-  const precioLinea = (noEst && p._precioUSD != null && isFinite(p._precioUSD) && Math.abs(p._precioUSD) >= 0.005)
+  const cd = capitalDentroAhora(p); // null → se pinta el «depo» de siempre
+  const conRet = !!(cd && cd.conRetiros); // no estable del que ya se ha retirado algo
+  const hayPrecioRet = conRet && Math.abs(cd.precioRetirado) >= 0.005;
+  const precioRetTxt = hayPrecioRet ? `${cd.precioRetirado > 0 ? "+" : ""}${fmtUSD(cd.precioRetirado)}` : "";
+  const precioLinea = conRet
+    ? (Math.abs(cd.precioDentro) >= 0.005
+        ? `<div class="text-[10px] text-slate-400 mt-0.5">${infoToggle(
+            `precio de ${p.asset}: <span class="${pnlColor(cd.precioDentro)}">${cd.precioDentro > 0 ? "+" : ""}${fmtUSD(cd.precioDentro)}</span>`,
+            `Lo que valen hoy los ${p.asset} que siguen dentro menos lo que te costaron: solo cambia porque ${p.asset} ${cd.precioDentro >= 0 ? "sube" : "baja"} de precio. <b>No es interés</b>: no entra en Ganancias ni en las fees del portfolio, y se da la vuelta si el precio cambia de sentido.${hayPrecioRet ? ` Lo que el precio ya te dio o te quitó con lo que retiraste (${precioRetTxt}) está aparte, en «▾ detalles».` : ""}`)}</div>`
+        : "")
+    : (noEst && p._precioUSD != null && isFinite(p._precioUSD) && Math.abs(p._precioUSD) >= 0.005)
     ? `<div class="text-[10px] text-slate-400 mt-0.5">${infoToggle(
         `precio de ${p.asset}: <span class="${pnlColor(p._precioUSD)}">${p._precioUSD > 0 ? "+" : ""}${fmtUSD(p._precioUSD)}</span>`,
         `Lo que ha cambiado el valor en dólares solo porque ${p.asset} ha ${p._precioUSD >= 0 ? "subido" : "bajado"} de precio ${p.closed ? "entre que lo depositaste y lo retiraste" : "desde que lo depositaste"}. <b>No es interés</b>: no entra en Ganancias ni en las fees del portfolio${p.closed ? "" : ", y se da la vuelta si el precio cambia de sentido"}.`)}</div>`
@@ -1548,17 +1595,21 @@ function lendingCard(p) {
   const interesTokLinea = (noEst && gain != null && p._interesTok != null)
     ? `<div class="text-[10px] text-slate-400 mt-0.5">${p._interesTok > 0 ? "+" : ""}${fmtToken(p._interesTok, p.asset)}</div>`
     : "";
-  const cd = capitalDentroAhora(p); // null → se pinta el «depo» de siempre
   const tipoHoy = (p.tipoHoy != null && isFinite(p.tipoHoy) && p.tipoHoy > 0) ? p.tipoHoy : null;
   const capitalLinea = !cd
     ? `<div class="text-[10px] text-slate-400 mt-0.5">depo ${p.depositedUSD == null ? "—" : fmtUSD(p.depositedUSD)}${depTokTxt}</div>`
     : cd.noEstable
       ? `<div class="text-[10px] text-slate-400 mt-0.5">capital dentro ${fmtToken(cd.dentro, p.asset)}</div>
-        <div class="text-[10px] text-slate-400 mt-0.5">coste ${fmtUSD(p.depositedUSD)}</div>`
+        <div class="text-[10px] text-slate-400 mt-0.5">${conRet
+          ? infoToggle(`coste ${fmtUSD(cd.coste)}`, `Lo que te costaron en dólares los ${p.asset} que siguen dentro, a su precio medio de entrada. Cada retiro se lleva su parte de ese coste.`)
+          : `coste ${fmtUSD(p.depositedUSD)}`}</div>`
       : `<div class="text-[10px] text-slate-400 mt-0.5">capital dentro ${fmtUSD(cd.dentro)}</div>`;
   const retiradasLinea = (cd && !cd.noEstable && gain != null && cd.retiradas >= 0.005)
     ? `<div class="text-[10px] text-slate-400 mt-0.5">${infoToggle(`ya retiradas ${fmtUSD(cd.retiradas)}`,
         `Interés que ya salió del vault con tus retiros. El resto de las ganancias sigue dentro, sumado al valor actual. Por eso el capital dentro más las ganancias no da el valor actual.`)}</div>`
+    : (conRet && gain != null && cd.retiradasUSD >= 0.005)
+    ? `<div class="text-[10px] text-slate-400 mt-0.5">${infoToggle(`ya retiradas ${fmtToken(cd.retiradas, p.asset)}`,
+        `Interés que ya salió del vault con tus retiros (${fmtUSD(cd.retiradasUSD)} al precio de hoy). El resto de las ganancias sigue dentro, sumado al valor actual. Por eso el coste, el precio y las ganancias no suman el valor actual.`)}</div>`
     : "";
   el.innerHTML = `
     <div class="flex items-start justify-between gap-2">
@@ -1610,6 +1661,7 @@ function lendingCard(p) {
             ? `<div class="text-amber-300">Precio share corregido: <span class="font-semibold">${fmtUSD(p.sharePrice)}</span> <span class="text-slate-500">(derivado on-chain de tu última operación; Jupiter daba ${fmtUSD(p._heliusSharePrice)})</span></div>`
             : (p.sharePrice != null ? `<div>Precio share: ${fmtUSD(p.sharePrice)}</div>` : "")}
         ${p.withdrawnUSD ? `<div>Total retirado: ${fmtUSD(p.withdrawnUSD)}</div>` : ""}
+        ${hayPrecioRet ? `<div>Precio de ${p.asset} en lo ya retirado: <span class="${pnlColor(cd.precioRetirado)}">${precioRetTxt}</span></div>` : ""}
         ${(noEst && p._lendTok && p._subyacenteAhora > 0) ? `<div>En el vault ahora: ${fmtToken(p._subyacenteAhora, p.asset)} · depositado ${fmtToken(p._lendTok.dep, p.asset)}${p._lendTok.wd > 0 ? ` · retirado ${fmtToken(p._lendTok.wd, p.asset)}` : ""}</div>` : ""}
         <div class="text-[10px] text-slate-500 mt-1">${p._priceFromOnchain
           ? "Valor actual leído directamente del vault on-chain de Jupiter Lend (campo token_exchange_price del Lending account). Coste base reconstruido del histórico de transacciones del owner."
