@@ -1424,8 +1424,52 @@ function managementFooterHTML(link) {
 // así que la columna útil es el CAPITAL DENTRO (neto tras cada movimiento). El valor
 // en dólares del momento va en el tooltip del importe (los subyacentes no siempre son
 // estables: en jlSOL las cantidades son SOL y el USD de entonces no es el de hoy).
+// Capital que queda DENTRO tras cada movimiento, en la moneda del vault: lo metido menos lo
+// sacado, sin bajar de cero — si un retiro saca más de lo que había dentro, lo que sobra era
+// interés. UNA sola cuenta para la tabla «📜 logs» y para la línea «capital dentro» de la ficha:
+// así no pueden decir cosas distintas. Mismo criterio que capitalDentroSerie de evm/app.js.
+function capitalDentroSerie(events) {
+  const evs = (events || []).filter((e) => e && isFinite(e.amt) && e.amt > 0);
+  let dentro = 0;
+  const serie = evs.map((e) => {
+    dentro += e.type === "dep" ? e.amt : -e.amt;
+    if (dentro < 1e-9) dentro = 0;
+    return dentro;
+  });
+  return { evs, serie };
+}
+
+// Lo que la ficha de un préstamo ABIERTO enseña como «capital dentro»: el último valor de esa
+// cuenta. El «depo» de antes es depositedUSD: TODO lo depositado desde el principio, sin restar
+// retiros y en dólares del día de cada depósito; con retiros de por medio no dice lo que hay
+// dentro (y contradice a la tabla). Solo cambia lo que se pinta: depositedUSD, withdrawnUSD,
+// las ganancias y los totales siguen igual.
+//   · Estable (USDC…): un token = $1, así que se pinta en dólares. `retiradas` = el interés que
+//     ya salió del vault con los retiros (dentro − (metido − sacado)).
+//   · No estable (SOL…): se pinta en tokens, con el coste en dólares al lado (depositedUSD, por el
+//     que la ficha cuadra: coste + interés + precio = valor). Solo si NUNCA se ha retirado: con
+//     retiros ese coste ya no es el de lo que queda dentro, y se deja el «depo» de siempre.
+// Devuelve null —y la ficha pinta el «depo» de siempre— si el préstamo está cerrado, si el
+// historial está incompleto o si los movimientos no dan las mismas sumas que la ficha.
+function capitalDentroAhora(p) {
+  if (!p || p.closed || p._histIncompleta || p.depositedUSD == null || !isFinite(p.depositedUSD)) return null;
+  const { evs, serie } = capitalDentroSerie(p._lendEvents);
+  if (!evs.length) return null;
+  const dep = evs.reduce((t, e) => t + (e.type === "dep" ? e.amt : 0), 0);
+  const wd = evs.reduce((t, e) => t + (e.type === "dep" ? 0 : e.amt), 0);
+  const dentro = serie[serie.length - 1];
+  if (p._noEstable) {
+    const tok = p._lendTok;
+    if (wd > 0 || !tok || tok.wd > 0 || Math.abs(dep - tok.dep) > 1e-6 * Math.max(1, tok.dep)) return null;
+    return { noEstable: true, dentro, retiradas: 0 };
+  }
+  const cerca = (a, b) => Math.abs(a - b) <= Math.max(0.01, 0.002 * Math.abs(b));
+  if (!cerca(dep, p.depositedUSD) || !cerca(wd, p.withdrawnUSD || 0)) return null; // ficha y movimientos no hablan del mismo historial (o el activo no vale $1)
+  return { noEstable: false, dentro, retiradas: Math.max(0, dentro - (dep - wd)) };
+}
+
 function solLendingLogHTML(p) {
-  const evs = (p._lendEvents || []).filter((e) => e && isFinite(e.amt) && e.amt > 0);
+  const { evs, serie } = capitalDentroSerie(p._lendEvents);
   if (!evs.length) return "";
   const fmtDate = (ts) => {
     if (!ts) return "—";
@@ -1437,11 +1481,9 @@ function solLendingLogHTML(p) {
   const fmtTx = (sig) => sig
     ? `<a href="https://solscan.io/tx/${sig}" target="_blank" class="font-mono text-fuchsia-300 hover:underline">${sig.slice(0, 6)}…${sig.slice(-4)}</a>`
     : `<span class="text-slate-600">—</span>`;
-  let dentro = 0;
-  const rows = evs.map((e) => {
+  const rows = evs.map((e, i) => {
     const esDep = e.type === "dep";
-    dentro += esDep ? e.amt : -e.amt;
-    if (dentro < 1e-9) dentro = 0;
+    const dentro = serie[i];
     const tip = (e.usd != null && isFinite(e.usd)) ? ` title="≈ ${fmtUSD(e.usd)} en ese momento"` : "";
     return `
       <tr class="border-t border-slate-800">
@@ -1506,6 +1548,18 @@ function lendingCard(p) {
   const interesTokLinea = (noEst && gain != null && p._interesTok != null)
     ? `<div class="text-[10px] text-slate-400 mt-0.5">${p._interesTok > 0 ? "+" : ""}${fmtToken(p._interesTok, p.asset)}</div>`
     : "";
+  const cd = capitalDentroAhora(p); // null → se pinta el «depo» de siempre
+  const tipoHoy = (p.tipoHoy != null && isFinite(p.tipoHoy) && p.tipoHoy > 0) ? p.tipoHoy : null;
+  const capitalLinea = !cd
+    ? `<div class="text-[10px] text-slate-400 mt-0.5">depo ${p.depositedUSD == null ? "—" : fmtUSD(p.depositedUSD)}${depTokTxt}</div>`
+    : cd.noEstable
+      ? `<div class="text-[10px] text-slate-400 mt-0.5">capital dentro ${fmtToken(cd.dentro, p.asset)}</div>
+        <div class="text-[10px] text-slate-400 mt-0.5">coste ${fmtUSD(p.depositedUSD)}</div>`
+      : `<div class="text-[10px] text-slate-400 mt-0.5">capital dentro ${fmtUSD(cd.dentro)}</div>`;
+  const retiradasLinea = (cd && !cd.noEstable && gain != null && cd.retiradas >= 0.005)
+    ? `<div class="text-[10px] text-slate-400 mt-0.5">${infoToggle(`ya retiradas ${fmtUSD(cd.retiradas)}`,
+        `Interés que ya salió del vault con tus retiros. El resto de las ganancias sigue dentro, sumado al valor actual. Por eso el capital dentro más las ganancias no da el valor actual.`)}</div>`
+    : "";
   el.innerHTML = `
     <div class="flex items-start justify-between gap-2">
       <div class="min-w-0">
@@ -1526,13 +1580,14 @@ function lendingCard(p) {
       <div class="bg-slate-950/40 rounded-lg p-2">
         <div class="text-[10px] uppercase tracking-wide text-slate-500">Valor actual</div>
         <div class="font-semibold">${fmtUSD(p.currentValueUSD)}</div>
-        <div class="text-[10px] text-slate-400 mt-0.5">depo ${p.depositedUSD == null ? "—" : fmtUSD(p.depositedUSD)}${depTokTxt}</div>
+        ${capitalLinea}
         ${precioLinea}
       </div>
       <div class="bg-slate-950/40 rounded-lg p-2">
         <div class="text-[10px] uppercase tracking-wide text-slate-500">Ganancias (interés)</div>
         <div class="font-semibold ${gain == null ? "" : pnlColor(gain)}">${gain == null ? "—" : fmtUSD(gain)}</div>
         ${interesTokLinea}
+        ${retiradasLinea}
         <div class="text-[10px] text-slate-400 mt-0.5">${p.apr == null
           ? (p._histIncompleta ? infoToggle("APR — · historial incompleto",
               `Las participaciones de la cadena (${fmtToken(p.shares || 0, shareSymbol)}) no cuadran con los depósitos y retiros del historial: falta algún movimiento que el índice todavía no muestra, o entró jl sin contrapartida (una transferencia entre wallets). Antes que contar un depósito como interés, se deja en blanco y no se suma a las fees. Se completa solo en cuanto cuadre.`)
@@ -1540,7 +1595,8 @@ function lendingCard(p) {
               `El interés de un préstamo de ${p.asset} se mide en ${p.asset}: lo que sale del vault (o hay ahora en él) menos lo que depositaste. En este análisis no se ha podido comprobar con la cadena —no se leyó el vault, o algún movimiento no cuadra— y, antes que enseñar la subida o bajada del precio como si fuera interés, se deja en blanco y no se suma a las fees. Si fue un fallo de lectura, se rellena solo en el siguiente análisis.`)
             : p._aprTooEarly ? `APR — <span class="text-slate-500">(esperando ≥ 1 día)</span>` : "APR —")
           : infoToggle(`APR ~ ${p.apr.toFixed(1)}% · MPR ~ ${(p.apr / 12).toFixed(2)}%`,
-              `Anualizado sobre el <b>capital medio</b> del periodo${p.aprBaseUSD ? " (" + fmtUSD(p.aprBaseUSD) + ")" : ""}, no sobre el de hoy. Si no fuera así, meter dinero nuevo hundiría el APR sin que el vault hubiera cambiado de tasa: el interés viejo se repartiría entre un capital que aún no lo ha generado.`)}</div>
+              `Anualizado sobre el <b>capital medio</b> del periodo${p.aprBaseUSD ? " (" + fmtUSD(p.aprBaseUSD) + ")" : ""}, no sobre el de hoy. Si no fuera así, meter dinero nuevo hundiría el APR sin que el vault hubiera cambiado de tasa: el interés viejo se repartiría entre un capital que aún no lo ha generado.${tipoHoy != null ? " <b>Hoy paga</b> es otra cosa: el tipo que Jupiter publica para este vault ahora mismo (con incentivos, si los hay). Cambia cada día." : ""}`)}</div>
+        ${tipoHoy != null ? `<div class="text-[10px] text-slate-400 mt-0.5">hoy paga ~${tipoHoy.toFixed(1)}%</div>` : ""}
       </div>
     </div>
     <details class="text-xs">
@@ -2029,6 +2085,16 @@ async function analyze() {
         if (lendRecon.length) state.positions.push(...lendRecon);
       } catch (e) { console.warn("[jl-recon]", e); }
     }
+
+    // Lo que paga HOY cada vault de Jupiter Lend, para sus fichas (abiertas y cerradas). Solo
+    // se pinta: no entra en ningún cálculo. Si la lectura falla, la ficha sale sin esa línea.
+    try {
+      const jlPos = state.positions.filter((p) => p && p._lending && p.protocol === "jupiter-lend" && p.mint);
+      if (jlPos.length && typeof document !== "undefined") {
+        const tipos = await jupLendTiposHoy();
+        for (const p of jlPos) p.tipoHoy = tipos.get(p.mint) || null;
+      }
+    } catch (e) { console.warn("[jl-tipo-hoy]", e); }
 
     // Valor realizable de fees (parte A wallet + parte B por posición), YA con las
     // reconstruidas incluidas en el inventario por token. best-effort.
@@ -3245,6 +3311,41 @@ function capitalMedioLendSol(dep, wd, hastaTs, campo = "usd") {
   }
   area += dentro * Math.max(0, hastaTs - prev);
   return area / total;
+}
+
+// Tipo que Jupiter publica HOY para cada vault de Lend (% anual, con incentivos si los hay). La
+// ficha enseña el APR medio de toda la vida del préstamo; esto es lo otro: lo que paga hoy. Es
+// el mismo dato y el mismo campo que usa el botón «Prestar» de [pro], para que ficha y botón no
+// puedan decir cosas distintas. Una lectura cada 5 min; NUNCA rechaza ni retiene el análisis:
+// si falla o tarda más de 6 s devuelve un mapa vacío y la ficha sale sin la línea «hoy paga»
+// (jamás con un «0 %» inventado). Un fallo no se guarda. La petición no lleva ninguna dirección.
+const JUP_LEND_TOKENS_URL = "https://lite-api.jup.ag/lend/v1/earn/tokens";
+let _jupLendTipos = null; // { t, p: Promise<Map(mint de la participación → %)> }
+async function jupLendTiposLeer() {
+  const r = await fetch(JUP_LEND_TOKENS_URL);
+  if (!r.ok) throw new Error("HTTP " + r.status);
+  const j = await r.json();
+  const lista = Array.isArray(j) ? j : ((j && j.data) || []);
+  const m = new Map();
+  for (const v of lista) {
+    const tipo = Number((v && (v.totalRate || v.supplyRate)) || 0) / 100;
+    if (v && v.address && isFinite(tipo) && tipo > 0) m.set(v.address, tipo);
+  }
+  if (!m.size) throw new Error("lista de vaults vacía");
+  return m;
+}
+function jupLendTiposHoy() {
+  if (_jupLendTipos && Date.now() - _jupLendTipos.t < 5 * 60 * 1000) return _jupLendTipos.p;
+  const entrada = { t: Date.now(), p: null };
+  entrada.p = Promise.race([
+    jupLendTiposLeer(),
+    new Promise((res) => setTimeout(() => res(null), 6000)),
+  ]).catch(() => null).then((m) => {
+    if (!m && _jupLendTipos === entrada) _jupLendTipos = null;
+    return m || new Map();
+  });
+  _jupLendTipos = entrada;
+  return entrada.p;
 }
 
 // Activos cuyo lending se puede medir en dólares sin engañarse: valen ~$1 siempre.
